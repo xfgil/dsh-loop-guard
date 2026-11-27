@@ -1,6 +1,6 @@
 {
   "name": "@qzsecftb/dsh-loop-guard",
-  "version": "0.1.0",
+  "version": "0.2.3",
   "description": "给 agent 的干活循环加两道刹：同一个动作反复撞墙就停下来告诉你，长任务跑久了中间说一句进展。Two brakes for a stuck agent loop: detect repeated failing actions and narrate long-running work.",
   "keywords": [
     "dsh",

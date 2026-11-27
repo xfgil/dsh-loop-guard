@@ -13,9 +13,11 @@ import {
   createLedger,
   fingerprintOf,
   isReadOnly,
+  isReviewTool,
   narrateLine,
   stableStringify,
   stopMessage,
+  warnMessage,
   targetOf,
 } from '../lib/detect.js';
 
@@ -79,14 +81,14 @@ function eq(actual, expected, label) {
   // 1) 同一个目标反复动（turn 33 的形态：每次内容都不一样）
   //
   // 注意断言**第一次**叫停的时机，不是「循环结束时还有没有返回值」——
-  // 叫停之后按设计会闭嘴（`muteAfterTrip`），最后一次必然是 null。
-  const l = createLedger({ maxSameTarget: 3, maxSameCall: 99, maxFailures: 99, maxCallsPerTurn: 999 });
+  // 叫停之后按设计会锁住同一个目标（`relocked`），最后一次必然是锁定。
+  const l = createLedger({ maxSameTarget: 3, targetWarnAt: 0, maxSameCall: 99, maxFailures: 99, maxCallsPerTurn: 999 });
   const v1 = [];
   for (let i = 0; i < 5; i += 1) {
     v1.push(l.noteCall('write', { file_path: 'D:/x.py', content: `第 ${i} 版` }));
   }
   ok(v1[3] !== null && v1[3].kind === 'same-target', 'ledger：内容每次不同，仍按「同一个目标」叫停');
-  eq(v1[4], null, 'ledger：叫停之后同一轮闭嘴（不是每步都喊）');
+  ok(v1[4] !== null && v1[4].kind === 'relocked', 'ledger：叫停之后同一个目标继续被拒，别当一次性通知');
 
   // 2) 一模一样的调用
   const l2 = createLedger({ maxSameCall: 2, maxSameTarget: 999, maxFailures: 99, maxCallsPerTurn: 999 });
@@ -117,13 +119,100 @@ function eq(actual, expected, label) {
   for (let i = 0; i < 6; i += 1) v5.push(l5.noteCall(`t${i}`, { file_path: `D:/f${i}` }));
   ok(v5[3] !== null && v5[3].kind === 'budget', 'ledger：单轮工具调用超量也叫停');
 
-  // 6) 叫停之后不再重复吼
-  const l6 = createLedger({ maxSameTarget: 2, muteAfterTrip: true });
-  for (let i = 0; i < 3; i += 1) l6.noteCall('write', { file_path: 'D:/x' });
-  eq(l6.noteCall('write', { file_path: 'D:/x' }), null, 'ledger：叫停后同一轮不再重复叫停');
+  // 5b) `maxCallsPerTurn: 0` = 不设上限（2026-11-27）。
+  //
+  // 这条测试必须能变红：把 judge() 里那一截 `cap > 0 &&` 删掉，配 0 会变成
+  // 「第二次调用就拦」—— 下面 v5b 立刻出现 kind === 'budget'。
+  {
+    const l5b = createLedger({ maxSameCall: 999, maxSameTarget: 999, maxFailures: 999, maxCallsPerTurn: 0 });
+    const v5b = [];
+    for (let i = 0; i < 50; i += 1) v5b.push(l5b.noteCall(`t${i}`, { file_path: `D:/g${i}` }));
+    ok(v5b.every((v) => v === null), 'ledger：maxCallsPerTurn=0 时不按次数叫停');
+  }
+
+  // 6) 叫停之后：**同一个目标**继续拒（换写法也拒），换目标才放行。
+  //    2026-11-08 改。原来是「整轮静音」，结果模型看到「停一下」就换个写法
+  //    再试，插件不再响应 —— 那份拒绝被降级成了一次性通知。
+  {
+    const l6 = createLedger({ maxSameTarget: 2, targetWarnAt: 0, muteAfterTrip: true });
+    l6.noteCall('write', { file_path: 'D:/x' });
+    l6.noteCall('write', { file_path: 'D:/x' });
+    const first = l6.noteCall('write', { file_path: 'D:/x' });
+    ok(first !== null && first.kind === 'same-target', 'ledger：动满就叫停');
+    const again = l6.noteCall('write', { file_path: 'D:/x' });
+    ok(again !== null && again.kind === 'relocked', 'ledger：叫停后同一个目标继续被拒（换写法也不行）');
+    eq(l6.noteCall('write', { file_path: 'D:/y' }), null, 'ledger：换成别的目标就放行（这才是「换个脑子」）');
+  }
+
+  // 6a) 审查动作永远放行，且跑完能解锁（2026-11-09 加）。
+  //     白开水原话：截停之后该起子代理判断「我这么做有没有问题、会引发
+  //     什么后果」，然后自己决定继续还是换路 —— 不是强制换路。
+  {
+    const l6a = createLedger({ maxSameTarget: 2, targetWarnAt: 0, maxSameCall: 99, muteAfterTrip: true });
+    l6a.noteCall('write', { file_path: 'D:/z' });
+    l6a.noteCall('write', { file_path: 'D:/z' });
+    const trip = l6a.noteCall('write', { file_path: 'D:/z' });
+    ok(trip !== null && trip.kind === 'same-target', 'ledger：先撞满（为解锁测试做准备）');
+    const stillLocked = l6a.noteCall('write', { file_path: 'D:/z' });
+    ok(stillLocked !== null && stillLocked.kind === 'relocked', 'ledger：锁着的时候同一个目标还是拒');
+    // 锁着的时候，审查动作不该被拒
+    eq(l6a.noteCall('ask_advisor', { question: '我这么做有没有问题' }), null, 'ledger：被锁之后 ask_advisor 依然能调');
+    eq(l6a.noteCall('spawn_teammate', { name: 'x' }), null, 'ledger：被锁之后派子代理依然能调');
+    // 解锁：清掉锁，目标计数归零
+    ok(l6a.clearTrip() === true, 'ledger：clearTrip 能解掉锁');
+    eq(l6a.get().tripped, null, 'ledger：解锁后 tripped 为空');
+    eq(l6a.noteCall('write', { file_path: 'D:/z' }), null, 'ledger：解锁后原来的目标能重新动（完整新配额）');
+  }
+
+  // 6a2) 没被锁的时候 clearTrip 返回 false，不要凭空造出「解锁」事件
+  {
+    const l6a2 = createLedger({ maxSameTarget: 4, targetWarnAt: 0 });
+    ok(l6a2.clearTrip() === false, 'ledger：本来就没锁，clearTrip 返回 false');
+  }
+
+  // 6a3) isReviewTool：判据本身
+  {
+    ok(isReviewTool('ask_advisor') === true, 'isReviewTool：认得 ask_advisor');
+    ok(isReviewTool('spawn_teammate') === true, 'isReviewTool：认得 spawn_teammate');
+    ok(isReviewTool('write') === false, 'isReviewTool：write 不是审查动作');
+    ok(isReviewTool(undefined) === false, 'isReviewTool：undefined 不乱认');
+  }
+
+  // 6a4) 反复问顾问不该被 same-call 判据拦（2026-11-09 加）。
+  //      这是 isReviewTool 真正的作用点。注意必须用**完全相同的参数**：
+  //      第一版这里每句 question 都不一样，指纹不同自然不撞 maxSameCall，
+  //      破坏免疫后测试照样全绿 —— 假通过。改成同一句才测得到。
+  {
+    const l6a4 = createLedger({ maxSameCall: 2, maxSameTarget: 4, targetWarnAt: 0 });
+    const same = { question: '我这么做有没有问题' };
+    eq(l6a4.noteCall('ask_advisor', same), null, '审查：第一次问顾问放行');
+    eq(l6a4.noteCall('ask_advisor', same), null, '审查：第二次原样再问也放行');
+    eq(l6a4.noteCall('ask_advisor', same), null, '审查：第三次原样再问仍放行（不撞 maxSameCall）');
+    eq(l6a4.noteCall('ask_advisor', same), null, '审查：第四次原样再问仍放行');
+    ok(l6a4.get().tripped === null, '审查：连问四次也没触发叫停');
+    // 对照组：同样的调用次数换成 write，第三次就该撞
+    const l6a4c = createLedger({ maxSameCall: 2, maxSameTarget: 4, targetWarnAt: 0 });
+    l6a4c.noteCall('write', { file_path: 'D:/w' });
+    l6a4c.noteCall('write', { file_path: 'D:/w' });
+    const third = l6a4c.noteCall('write', { file_path: 'D:/w' });
+    ok(third !== null && third.kind === 'same-call', '对照：write 同参数第三次就撞（证明 maxSameCall 本身是活的）');
+  }
+
+  // 6b) 轻提醒：到 targetWarnAt 只提示、不锁，而且只说一次
+  {
+    const l6b = createLedger({ maxSameTarget: 4, targetWarnAt: 3, maxSameCall: 99, muteAfterTrip: true });
+    l6b.noteCall('write', { file_path: 'D:/w' });
+    l6b.noteCall('write', { file_path: 'D:/w' });
+    const w = l6b.noteCall('write', { file_path: 'D:/w' });
+    ok(w !== null && w.kind === 'warn', 'ledger：到 targetWarnAt 给轻提醒');
+    eq(l6b.get().tripped, null, 'ledger：轻提醒不锁定（没记进 tripped）');
+    eq(l6b.noteCall('write', { file_path: 'D:/w' }), null, 'ledger：轻提醒只说一次，第 4 次才锁');
+    const locked = l6b.noteCall('write', { file_path: 'D:/w' });
+    ok(locked !== null && locked.kind === 'same-target', 'ledger：第 5 次（超 maxSameTarget=4）真锁');
+  }
 
   // 7) reset 之后重新记账
-  const l7 = createLedger({ maxSameTarget: 2 });
+  const l7 = createLedger({ maxSameTarget: 2, targetWarnAt: 0 });
   l7.noteCall('write', { file_path: 'D:/x' });
   l7.reset();
   eq(l7.noteCall('write', { file_path: 'D:/x' }), null, 'ledger：换了轮次账本清空（不记仇）');
@@ -133,12 +222,36 @@ function eq(actual, expected, label) {
   eq(l8.noteCall('write', { file_path: 'D:/x' }), null, 'ledger：enabled=false 时不叫停');
 }
 
-// ── stopMessage：必须给出一条别的出路 ───────────────────────────────────
+// ── 撞墙提醒：必须说清「不拦你」，还得给一条别的出路 ─────────────────────
+//
+// 2026-11-27 改：硬限制改软限制。白开水原话「硬限制改软限制吧，只提醒不锁」。
+// 所以这里从「预告下一次会被拒」改成「明确说不会拦」——断言跟着反转，
+// 而且反转得有意义：文本里再出现「会被拒绝」「被锁住」就是退回去了。
 {
   const text = stopMessage({ kind: 'same-target', detail: 'file:D:/x.py 被动了 12 次', tool: 'write' });
   ok(text.includes('12'), 'stopMessage：把实际次数说出来');
-  ok(text.includes('不要再试'), 'stopMessage：明确禁止再试变体');
   ok(text.includes('办不成就说办不成'), 'stopMessage：给出「放弃」这条出路');
+  ok(text.includes('ask_advisor'), 'stopMessage：把 ask_advisor 点名说出来（不是「自己再想想」）');
+  ok(text.includes('判断权在你'), 'stopMessage：把判断权还给它（不是强制换路）');
+  ok(text.includes('会不会把别的东西弄坏'), 'stopMessage：让它先想后果');
+  // 核心断言：不能再说拒绝/锁定。
+  ok(!text.includes('会被拒绝'), 'stopMessage：不再预告「下一次调用会被拒绝」（改软了）');
+  ok(!text.includes('被锁'), 'stopMessage：不再说目标被锁住');
+}
+
+// ── 撞满之后仍然撞：话一样是提醒，不是拒绝 ───────────────────────────────
+{
+  const text = stopMessage({ kind: 'relocked', detail: 'file:D:/x 被动了 6 次（还在原地）', tool: 'write' });
+  ok(!text.includes('会被拒绝') && !text.includes('被锁'), 'stopMessage(relocked)：仍然是提醒，不是政策拒绝');
+  ok(text.includes('还在原地'), 'stopMessage(relocked)：保留「还在原地」这个信息');
+}
+
+// ── warnMessage：轻提醒，只是提一句 ───────────────────────────────────────
+{
+  const text = warnMessage({ kind: 'warn', detail: 'file:D:/x 已经动了 3 次', tool: 'write' });
+  ok(text.includes('3'), 'warnMessage：把次数说出来');
+  ok(!text.includes('锁'), 'warnMessage：不再预告会被锁');
+  ok(!text.includes('ask_advisor'), 'warnMessage：还不到喊顾问的程度，别拿重炮打蚊子');
 }
 
 // ── narrateLine：长任务播报 ─────────────────────────────────────────────

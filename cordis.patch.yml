@@ -1,3 +1,9 @@
 - insert:
     - id: loop-guard
-      name: dsh-loop-guard
+      name: "@qzsecftb/dsh-loop-guard"
+      config:
+        maxSameTarget: 10
+        targetWarnAt: 7
+        maxSameCall: 6
+        # 0 = 不设上限（2026-11-27 白开水要求：别再拿调用次数拦）
+        maxCallsPerTurn: 0
