@@ -329,5 +329,99 @@ function eq(actual, expected, label) {
   ok(hits[0].step <= 12, `turn33 复现：在第 ${hits[0].step} 次调用内就叫停（不是跑到第 59 次才喊）`);
 }
 
+
+// 2026-12-03：后台观察允许原样重复，失败依旧记账。
+{
+  const ledger = createLedger();
+  const names = ['job_output', 'job_list', 'terminal_read', 'advisor_watch'];
+  for (const name of names) {
+    ok(isReadOnly(name), name + ' 是只读');
+    const values = Array.from({ length: 15 }, () => ledger.noteCall(name, { job_id: 'wait-a' }));
+    ok(values.every(value => value === null), name + ' 原样观察十五次不误报');
+  }
+  for (let i = 0; i < 5; i++) ledger.noteResult(false);
+  eq(ledger.noteCall('job_output', { job_id: 'wait-a' })?.kind, 'failures', '观察失败仍提示连续失败');
+}
+
+// 真实接线：inbox 只有 user，正文通过 session/event，状态按会话隔离。
+const { apply } = await import('../lib/index.js');
+function fakeHost() {
+  const hooks = new Map();
+  let guard;
+  let route;
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    on(name, fn) { const list = hooks.get(name) ?? []; list.push(fn); hooks.set(name, list); return () => {}; },
+    effect(fn) { return fn(); },
+    inject(_services, fn) { return fn(ctx); },
+    tools: { guard(fn) { guard = fn; return () => {}; } },
+    webServer: { register(spec) { route = spec.handler; return () => {}; } },
+  };
+  apply(ctx, { maxSameTarget: 2, targetWarnAt: 1, maxSameCall: 99, tripNoticeEveryMs: 20000 });
+  return {
+    event(sid, turn, content, type = 'assistant/message') {
+      for (const fn of hooks.get('session/event') ?? []) fn({ id: sid }, { type, data: { turn, message: { role: 'assistant', content } } });
+    },
+    async step(sid, turn, step = 1) {
+      const payload = { agent: { session: { id: sid } }, turn, step, messages: [{ role: 'user', content: [{ type: 'text', text: 'inbox user' }] }] };
+      const fns = hooks.get('agent/pre-step') ?? [];
+      const dispatch = async i => i < fns.length ? fns[i](payload, () => dispatch(i + 1)) : { kind: 'enter', messages: [] };
+      return dispatch(0);
+    },
+    call(sid, name, args) { const exec = { agent: { session: { id: sid } }, name, arguments: args }; eq(guard(exec), undefined, '守卫始终放行'); return exec; },
+    async result(exec, value) { for (const fn of hooks.get('tools/post-execute') ?? []) await fn(exec, value, async () => ({ kind: 'keep' })); },
+    async snapshot() { let body; await route({}, { writeHead() {}, end(text) { body = text; } }); return JSON.parse(body); },
+  };
+}
+const realNow = Date.now;
+let now = 1000000;
+Date.now = () => now;
+try {
+  const h = fakeHost();
+  await h.step('main', 1);
+  h.event('main', 1, [{ type: 'reasoning', text: 'private thought' }]);
+  eq((await h.snapshot()).sessions?.main?.alreadySpoke, false, '推理不算正文');
+  h.event('main', 1, [{ type: 'text', text: '进展已经说过' }]);
+  now += 200000;
+  eq((await h.step('main', 1, 2)).messages.length, 0, '正文事件后不再误催没说话');
+  eq((await h.snapshot()).sessions?.main?.alreadySpoke, true, '正文事件被记录');
+  await h.step('advisor', 1);
+  now += 200000;
+  ok((await h.step('advisor', 1, 2)).messages.some(m => m.content?.some(p => p.text?.includes('还没跟用户'))), '顾问没有正文仍会提醒');
+  eq((await h.step('main', 1, 3)).messages.length, 0, '顾问没有正文不影响主会话');
+  await h.step('main', 2);
+  h.event('main', 1, [{ type: 'text', text: '迟到的旧正文' }]);
+  eq((await h.snapshot()).sessions?.main?.alreadySpoke, false, '新轮不继承旧轮或迟到正文');
+  now += 200000;
+  ok((await h.step('main', 2, 2)).messages.length > 0, '新轮没说话仍会提醒');
+
+  const isolation = fakeHost();
+  await isolation.step('a', 1);
+  const oldExec = isolation.call('a', 'write', { file_path: 'D:/same.js', content: 'v1' });
+  await isolation.step('b', 1);
+  eq((await isolation.step('b', 1, 2)).messages.length, 0, 'A 的提醒不能被 B 取走');
+  let snap = await isolation.snapshot();
+  eq(snap.sessions?.a?.ledger.targets['file:D:/same.js'], 1, 'B 开轮不清 A 的账');
+  ok(snap.sessions?.a?.pendingWarn === true, 'A 的待发提醒留在 A');
+  ok((await isolation.step('a', 1, 2)).messages.length > 0, 'A 能收到自己的提醒');
+  isolation.call('b', 'write', { file_path: 'D:/same.js', content: 'v2' });
+  isolation.call('a', 'write', { file_path: 'D:/same.js', content: 'v3' });
+  now += 21000;
+  isolation.call('a', 'write', { file_path: 'D:/same.js', content: 'v4' });
+  snap = await isolation.snapshot();
+  eq(snap.sessions?.a?.ledger.tripped?.kind, 'same-target', 'A 的重复修改被独立识别');
+  eq(snap.sessions?.b?.ledger.tripped, null, 'A 撞墙不污染 B 的状态');
+  await isolation.result(oldExec, { isError: true });
+  snap = await isolation.snapshot();
+  eq(snap.sessions?.a?.ledger.consecutiveFailures, 1, '失败回填归 A');
+  eq(snap.sessions?.b?.ledger.consecutiveFailures, 0, 'A 失败不计入 B');
+  await isolation.step('a', 2);
+  await isolation.result(oldExec, { isError: true });
+  eq((await isolation.snapshot()).sessions?.a?.ledger.consecutiveFailures, 0, '迟到结果不污染新轮');
+  const unknown = isolation.call(undefined, 'write', { file_path: 'D:/unknown.js' });
+  await isolation.result(unknown, { isError: true });
+  eq((await isolation.snapshot()).sessions?.a?.ledger.consecutiveFailures, 0, '没有归属的调用不混入主会话');
+} finally { Date.now = realNow; }
+
 console.log(`\npass=${pass} fail=${fail}`);
 if (fail > 0) process.exitCode = 1;
